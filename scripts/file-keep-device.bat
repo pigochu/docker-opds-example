@@ -1,0 +1,1 @@
+pwsh.exe -ExecutionPolicy Bypass -File ".\file-keep-device.ps1"
