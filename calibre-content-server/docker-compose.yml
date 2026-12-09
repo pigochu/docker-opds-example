@@ -1,37 +1,69 @@
 services:
   calibre-content-server:
     container_name: calibre-content-server
-    image: calibre-content-server:8.3.0.001
+    environment:
+      LC_ALL: zh_TW.UTF-8
+      TZ: Asia/Taipei
+      # true 啟用使用者認證，false 關閉認證。
+      CALIBRE_ENABLE_AUTH: "true"
+      # QNAP 上的書庫根目錄。
+      QSYNC_LIBRARY_PATH: &qsync-library-path "/share/homes/pigo/.Qsync/calibre 書庫"
+      # 書庫名稱，必須至少輸入一個，本範例為兩個多書庫
+      CALIBRE_LIBRARIES: |-
+        漫畫
+        漫畫-升頻版
+    # image name 很重要，因為 build 時，會判斷版本
+    # 將來若升級，只需要改主版本，例如 9.20.0-r1 改成 9.21.0-r1 , 則會以 9.20.0 來build
+    # r1 代表 image 修訂編號，除非 dockerfile_inline 有異動，不然不用改
+    image: &image calibre-content-server:9.20.0-r1
     build:
       context: ./
-      #  RUN apt update && apt install inotify-tools wget python3 libegl-dev libopengl0 libxcb-cursor-dev libfreetype-dev xz-utils python3-pyqt6 -y
-
+      args:
+        IMAGE_REF: *image
       dockerfile_inline: |
-          FROM debian:bookworm
-          RUN apt update && \
-              apt install -y \
-              locales inotify-tools ca-certificates wget xz-utils psmisc \
-              python3 python3-pyqt6 libopengl0 libxcb-cursor0 libegl1 libopengl0 libfreetype6  && \
-              locale-gen zh_TW.UTF-8 && \
-              localedef -i zh_TW -f UTF-8 zh_TW.UTF-8
-          RUN wget -nv -O- https://download.calibre-ebook.com/linux-installer.sh | sh /dev/stdin version=8.3.0
-          RUN apt clean
+          # syntax=docker/dockerfile:1
+          ARG IMAGE_REF
+          ARG IMAGE_TAG=$${IMAGE_REF##*:}
+          ARG CALIBRE_VERSION=$${IMAGE_TAG%-r*}
+          FROM lscr.io/linuxserver/calibre:$${CALIBRE_VERSION}
+          ARG CALIBRE_VERSION
+          ENV CALIBRE_VERSION=$${CALIBRE_VERSION}
+          RUN apt update && apt install -y inotify-tools && apt clean && \
+              locale-gen zh_TW.UTF-8
     # restart: unless-stopped
     # user: "500:500"
     ports:
       - 8880:8880
     volumes:
       - "config:/config"
-      - "/share/homes/pigo/.Qsync/calibre 書庫:/books-ro:ro"
-    environment:
-      - LC_ALL=zh_TW.UTF-8
-      - TZ=Asia/Taipei
-
+      - type: bind
+        source: *qsync-library-path
+        target: /books-ro
+        read_only: true
     cap_add:
       - SYS_ADMIN
     entrypoint: >
       bash -c '
         set -e
+
+        library_paths=()
+        metadata_paths=()
+        while IFS= read -r library || [ -n "$$library" ]; do
+          [ -n "$$library" ] || continue
+          library_paths+=("/books/$$library")
+          metadata_paths+=("/books-ro/$$library/metadata.db")
+        done <<< "$$CALIBRE_LIBRARIES"
+        if [ "$${#library_paths[@]}" -eq 0 ]; then
+          echo "CALIBRE_LIBRARIES 至少需要設定一個書庫" >&2
+          exit 1
+        fi
+
+        auth_args=()
+        case "$$CALIBRE_ENABLE_AUTH" in
+          true) auth_args=(--enable-auth --userdb /config/users.sqlite) ;;
+          false) ;;
+          *) echo "CALIBRE_ENABLE_AUTH 必須是 true 或 false" >&2; exit 1 ;;
+        esac
 
         mkdir -p /books
         mkdir -p /tmp/overlay
@@ -41,11 +73,11 @@ services:
           mount -t overlay overlay -o lowerdir=/books-ro,upperdir=/tmp/overlay/upper,workdir=/tmp/overlay/work /books
 
           echo "啟動 content-server"
-          calibre-server "/books/漫畫" "/books/漫畫-升頻版" --port=8880 --shutdown-timeout=5 --enable-auth --userdb /config/users.sqlite & echo $! > /tmp/calibre.pid
+          calibre-server "$${library_paths[@]}" --port=8880 --shutdown-timeout=5 "$${auth_args[@]}" & echo $! > /tmp/calibre.pid
           SERVER_PID=$$(cat /tmp/calibre.pid)
           sleep 1
           echo "monitoring database"
-          inotifywait -e attrib "/books-ro/漫畫/metadata.db" "/books-ro/漫畫-升頻版/metadata.db" |
+          inotifywait -e attrib "$${metadata_paths[@]}" |
           while read -r file event; do
             now=$$(date "+%Y-%m-%d %H:%M:%S")
             echo "$$now 偵測到 $$file 發生異動。"
